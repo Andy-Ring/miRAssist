@@ -436,6 +436,9 @@ def build_postgres_candidate_query(
 
     params: Dict[str, Any] = {"candidate_limit": int(get_db_candidate_limit())}
     where_clauses: List[str] = []
+    if cfg.pair_gene:
+        where_clauses.append(f"UPPER({quote_identifier(gene_norm_col or 'gene_symbol')}) = :pair_gene")
+        params["pair_gene"] = cfg.pair_gene
 
     if cfg.novel and cfg.use_mirtarbase_evidence:
         novelty_cols = [col for col in MIRTARBASE_KNOWN_POSITIVE_COLUMNS if col in available]
@@ -647,6 +650,7 @@ class RetrievalConfig:
     use_mirtarbase_evidence: bool = True
     allow_min_support_relaxation: bool = False
     user_requested_strict_support: bool = False
+    pair_gene: Optional[str] = None
 
 
 # =============================================================================
@@ -1780,6 +1784,8 @@ def retrieve_candidates(
 
     _ensure_cols(ev, ["mirna_name", "gene_symbol", "support_count"])
     df = ev.copy()
+    if cfg.pair_gene:
+        df = df.loc[df["gene_symbol"].astype(str).map(_normalize_gene_symbol) == cfg.pair_gene]
 
     matched_tokens: List[str] = []
     if direction == "mirna_to_targets":
@@ -2099,6 +2105,7 @@ def retrieve_from_queryspec(
     )
 
     cfg = RetrievalConfig(
+        pair_gene=_normalize_gene_symbol(queryspec["gene"]) if queryspec.get("mirna") and queryspec.get("gene") else None,
         k_shortlist=int(queryspec.get("k", get_default_k())),
         min_support=int(filters.get("min_support", 1)),
         novel=bool(queryspec.get("novel", False)),

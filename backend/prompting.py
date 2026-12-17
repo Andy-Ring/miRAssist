@@ -63,7 +63,10 @@ Novel mode rules:
 Required output format:
 
 ## Interpretation
-- A short paragraph or 2-4 bullets stating:
+- First answer the user's scientific question directly. For questions about sufficiency or conflicting evidence, explain which conclusions the evidence permits before listing candidates.
+- A predicted site suggests sequence compatibility. Positive CLIP supports physical occupancy. Missing CLIP supplies no binding support and does not establish absence of binding. Cohort expression correlation measures association. Neither occupancy nor correlation alone establishes functional repression.
+- For every quoted cohort measurement, name its candidate and cohort in the same sentence or table row. Quote only the value from that candidate's evidence card. Identify pooled measurements explicitly.
+- Then give a short paragraph or 2-4 bullets stating:
   - what miRNA/gene is being queried
   - whether the task is miRNA->targets or gene->miRNAs
   - whether novel mode is on/off

@@ -133,6 +133,15 @@ def run_query_job(
             pathway_mode=pathway_mode,
         )
         print("[miRAssist] worker query overrides applied", flush=True)
+        message = qs.get("cohort_limitation") or qs.get("query_response")
+        if message:
+            result = {
+                "status": "done", "stage": "done", "query_id": query_id,
+                "queryspec": qs, "shortlist": [], "result_mode": "answer_only",
+                "answer": {"summary": message, "raw_text": message, "suggested_experiments": []},
+            }
+            persist(result)
+            return result
         checkpoint("planner")
         pathway_selection_internal = resolve_pathway_selection(qs)
         print("[miRAssist] worker pathway selection resolved", flush=True)
