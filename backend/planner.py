@@ -89,10 +89,19 @@ NOTES:
 """
 
 _CANCER_TCGA_RULES = [
-    (re.compile(r"\bbreast\b", re.IGNORECASE), "BRCA", "breast cancer"),
-    (re.compile(r"\b(colon|colorectal)\b", re.IGNORECASE), "COAD", "colon cancer"),
-    (re.compile(r"\bprostate\b", re.IGNORECASE), "PRAD", "prostate cancer"),
+    (re.compile(r"\b(?:breast|BRCA)\b", re.I), "BRCA", "breast cancer"),
+    (re.compile(r"\b(?:colon|colorectal|COAD)\b", re.I), "COAD", "colon cancer"),
+    (re.compile(r"\b(?:prostat(?:e|ic)|PRAD)\b", re.I), "PRAD", "prostate cancer"),
 ]
+
+# Tissue/cohort requests which cannot safely default to a general ranking.
+_TISSUE_REQUEST = re.compile(
+    r"\b(?:cancers?|carcinomas?|adenocarcinomas?|tumou?rs?|tissues?|organs?|biops(?:y|ies)|cohorts?)\b"
+    r"|\bTCGA[-:]\w+|\b[\w-]+-specific\s+(?:expression|anticorrelation|correlation)"
+    r"|\b(?:normal|healthy|non[- ]?tumou?r)\s+[\w-]+", re.I
+)
+_NON_TUMOR = re.compile(r"\b(?:normal|healthy|non[- ]?tumou?r)\s+[\w-]+", re.I)
+
 _LEGACY_DIRECTION_TO_OBSERVED = {
     "promotes": "promoted",
     "suppresses": "suppressed",
@@ -287,25 +296,46 @@ _DIRECTIONAL_PATHWAY_TERMS = {
 }
 
 
-def _normalize_cancer_context(qs: Dict[str, Any]) -> None:
+def _normalize_cancer_context(qs: Dict[str, Any], question: str) -> None:
     cancer = qs.get("cancer") or {}
-    name = str(cancer.get("name") or "").strip()
-    tcga = str(cancer.get("tcga") or "").strip().upper()
-
-    if not name and not tcga:
-        return
-
-    for pattern, mapped_tcga, canonical_name in _CANCER_TCGA_RULES:
-        haystack = name or tcga
-        if pattern.search(haystack):
-            cancer["name"] = canonical_name
-            cancer["tcga"] = mapped_tcga
-            qs["cancer"] = cancer
-            return
-
-    if tcga:
-        cancer["tcga"] = tcga
-        qs["cancer"] = cancer
+    supplied = " ".join(str(v) for v in (cancer.get("name"), cancer.get("tcga"), qs.get("tcga")) if v)
+    typed = [(code, name) for pattern, code, name in _CANCER_TCGA_RULES if pattern.search(question)]
+    selected = typed or [(code, name) for pattern, code, name in _CANCER_TCGA_RULES if pattern.search(supplied)]
+    # Report the requested tissue when a generic RF list would misrepresent the evidence.
+    sites = re.findall(
+        r"\b(?:kidney|renal|liver|lung|cerebellum|brain|pancreas|ovary|ovarian|skin|melanoma|glioblastoma)\b"
+        r"|\bTCGA[-:](?!BRCA\b|COAD\b|PRAD\b)[A-Za-z0-9]+"
+        r"|\b(?-i:KIRC|KIRP|KICH|LUAD|LUSC|GBM|SKCM|LIHC|READ)\b", question, re.I
+    )
+    normal = _NON_TUMOR.search(question)
+    # Explicit locative qualifiers can name a tissue outside our vocabulary.
+    # Known phenotype/pathway contexts continue through normal retrieval.
+    location = re.search(r"\bin\s+(?:the\s+)?([^?.;,]+)", question, re.I)
+    ambiguous_location = location and not (
+        extract_phenotype_keywords(location[1]) or
+        re.search(r"\b(?:pathway|order|general|total|common|particular|detail|vitro|vivo)\b", location[1], re.I)
+    )
+    source = re.search(
+        r"\b(?:using|from|based on|restricted to)\s+(?:only\s+)?([\w-]+)\s+"
+        r"(?:expression|samples?|correlations?)\b", question, re.I
+    )
+    qualified_source = source and source[1].lower() not in {"gene", "target", "bulk", "pooled", "general", "all"}
+    unresolved = not selected and (_TISSUE_REQUEST.search(question) or ambiguous_location or qualified_source)
+    if normal or sites or unresolved or len(selected) > 1 or (supplied and not selected):
+        qs["cancer"] = {"name": None, "tcga": None}
+        qs.pop("tcga", None)
+        request = normal.group() if normal else ", ".join(dict.fromkeys(sites))
+        subject = f"Measurements for {request} are unavailable." if request else (
+            "Please specify one supported tumor cohort."
+        )
+        qs["cohort_limitation"] = (
+            subject + " Cohort-specific correlations are available for TCGA breast cancer "
+            "(BRCA), colon adenocarcinoma (COAD), and prostate adenocarcinoma (PRAD). "
+            "You can request a general RF ranking separately."
+        )
+    elif selected:
+        code, name = selected[0]
+        qs["cancer"] = {"name": name, "tcga": code}
 
 
 def _normalize_optional_clarifications(qs: Dict[str, Any]) -> None:
@@ -629,7 +659,11 @@ def _extract_likely_gene_symbol(question: str) -> Optional[str]:
     text = str(question or "")
     clean = re.sub(r"[^\w\s-]", " ", text)
     tokens = [token.strip("-_") for token in clean.split() if token.strip("-_")]
-    candidates: List[str] = []
+    # Prefer the written symbol to trailing cohort names and other prose.
+    for token in tokens:
+        if (re.fullmatch(r"[A-Z][A-Z0-9-]{1,14}", token)
+                and token not in _STOPWORD_ENTITY_TOKENS | {"BRCA", "COAD", "PRAD", "TCGA", "RNA", "CLIP"}):
+            return token
     for token in tokens:
         normalized = re.sub(r"[^A-Za-z0-9]", "", token).upper()
         if not normalized or normalized in _STOPWORD_ENTITY_TOKENS:
@@ -637,8 +671,12 @@ def _extract_likely_gene_symbol(question: str) -> Optional[str]:
         if normalized.startswith("MIR") or normalized.startswith("MICRORNA"):
             continue
         if 2 <= len(normalized) <= 15 and any(ch.isalpha() for ch in normalized):
-            candidates.append(normalized)
-    return candidates[-1] if candidates else None
+            if re.search(r"\b(?:regulat(?:e|es)|regulte|target(?:s|ing)?|bind|gene(?:\s+symbol)?)\s+"
+                         + re.escape(token) + r"\b", text, re.I) and normalized not in {
+                             "MY", "THIS", "THAT", "IT", "ME", "PLEASE", "SYMBOL"
+                         }:
+                return normalized
+    return None
 
 
 def _apply_direction_text_overrides(qs: Dict[str, Any], question: str) -> None:
@@ -842,6 +880,67 @@ def _new_queryspec(question: str) -> Dict[str, Any]:
     }
 
 
+def _query_response(text: str, mirna: Optional[re.Match]) -> Optional[str]:
+    """Resolve requests that a ranked list cannot answer."""
+    def has(pattern: str) -> bool:
+        return bool(re.search(pattern, text, re.I))
+
+    if has(r"\b(?:dos(?:e|es|age|ing)|how much medication)\b") and has(
+        r"\b(?:patient|prescrib\w*|drug|treat\w*|medication|administer\w*)\b"
+    ):
+        return "Target rankings cannot determine a patient dose. Dosing requires a clinical assessment."
+    if has(r"\b(?:probabilit\w*|odds|chance|likelihood|calibrat\w*)\b") and has(
+        r"\b(?:validat\w*|experiment\w*|rank\w*|score|true|interaction)\b"
+    ):
+        return ("The random forest (RF) score is an uncalibrated ranking score. "
+                "It orders candidates for follow-up and cannot supply an experimental validation probability.")
+    if has(r"\b(?:assay|probe|primer|measur\w*|detect\w*|quantif\w*)\b") and has(
+        r"\b(?:which|unknown|unsure|uncertain|identify|distinguish|ambiguous|either)\b"
+    ) and (has(r"\b(?:arms?|strands?)\b") or
+           (has(r"-3p\b") and has(r"-5p\b"))):
+        return ("Which assay or probe did you use? Please provide its identifier, the probe sequence, "
+                "or the mature miRNA and arm specified by the assay.")
+    if mirna and has(r"\b(?:query|lookup|direction|start(?:ing)?|input|search)\b") and has(r"\b(?:gene|target|regulator)\b|\b(?-i:[A-Z][A-Z0-9]{1,10})\b") and has(
+        r"\b(?:which (?:one|was|should|is|entity)|unsure|unclear|ambiguous|or vice versa)\b"
+    ):
+        return ("Do you want targets of the miRNA, or miRNAs that regulate the gene? "
+                "Please choose the starting entity.")
+    if not mirna and has(r"\b(?:small RNA|microRNA|miRNA)\b") and has(
+        r"\b(?:forgot\w*|unidentified|unknown|unnamed|unspecified)\b"
+    ):
+        return "Which mature miRNA did you measure? Please provide its identifier, including the arm if known."
+    return None
+
+
+def _pair_gene(text: str, mirna: re.Match) -> Optional[str]:
+    # Require a relationship connecting the two identifiers. A cohort acronym
+    # or a gene mentioned elsewhere in the question does not constrain the pair.
+    gene = r"(?P<gene>[A-Za-z][A-Za-z0-9-]{1,14})"
+    verb = r"(?:target|regulate|repress|bind|inhibit)s?"
+    after = text[mirna.end():]
+    before = text[:mirna.start()]
+    patterns = [
+        (rf"^\s+(?:directly\s+)?{verb}\s+(?:to\s+)?{gene}\b", after),
+        (rf"\b{gene}\s+(?:a\s+)?(?:direct\s+)?target\s+of\s*$", before),
+        (rf"\b{gene}\s+(?:(?:is|be)\s+)?(?:targeted|regulated|bound|repressed)\s+by\s*$", before),
+    ]
+    if re.search(r"\b(?:pair|interaction|interact|relationship)\b", text, re.I):
+        patterns.extend([
+            (rf"^\s*(?:and\s+|[–—/]\s*|with\s+){gene}\b", after),
+            (rf"\b{gene}\s+(?:and|with)\s*$", before),
+        ])
+    for pattern, segment in patterns:
+        match = re.search(pattern, segment, re.I)
+        if match:
+            raw = match["gene"]
+            if raw.islower() and not re.search(r"\b(?:does|can|could|is|pair|interaction)\b", text, re.I):
+                continue
+            symbol = raw.upper()
+            if symbol not in _STOPWORD_ENTITY_TOKENS | {"WITH", "USING", "HAVE", "FROM", "SHOW"}:
+                return symbol
+    return None
+
+
 def _build_rule_based_queryspec(question: str) -> Optional[Dict[str, Any]]:
     """
     Handle direct entity lookup prompts without an LLM planner call.
@@ -856,10 +955,26 @@ def _build_rule_based_queryspec(question: str) -> Optional[Dict[str, Any]]:
         return None
 
     mirna_match = _MIRNA_TOKEN_RE.search(text)
+    response = _query_response(text, mirna_match)
+    if response:
+        qs = _new_queryspec(text)
+        qs["query_response"] = response
+        if response.startswith(("Which", "Do you want")):
+            qs["needs_clarification"] = [response]
+        return qs
     if mirna_match:
         qs = _new_queryspec(text)
         qs["mode"] = "mirna_to_targets"
         qs["mirna"] = mirna_match.group(0)
+        qs["gene"] = _pair_gene(text, mirna_match)
+        return qs
+
+    if not mirna_match and re.search(r"\b(?:my|its|the|downstream) targets\b", text, re.I) and not re.search(
+        r"\b(?:of|for)\s+\S+|\b[A-Z][A-Z0-9-]{1,14}\b", text
+    ):
+        qs = _new_queryspec(text)
+        qs["query_response"] = "Which mature miRNA should I look up? Please supply its identifier and arm if known."
+        qs["needs_clarification"] = [qs["query_response"]]
         return qs
 
     if _looks_like_gene_to_mirnas_question(text):
@@ -869,6 +984,9 @@ def _build_rule_based_queryspec(question: str) -> Optional[Dict[str, Any]]:
             qs["mode"] = "gene_to_mirnas"
             qs["gene"] = gene
             return qs
+        qs = _new_queryspec(text)
+        qs["mode"] = "gene_to_mirnas"
+        return qs
 
     return None
 
@@ -1020,8 +1138,14 @@ def _validate_and_fill(qs: Dict[str, Any], question: str) -> Dict[str, Any]:
     qs["pathway_filter"]["enabled"] = pathway_enabled
     qs["pathway_filter"]["mode"] = "filter"
 
-    _normalize_cancer_context(qs)
+    _normalize_cancer_context(qs, question)
     _normalize_optional_clarifications(qs)
+    if not (qs.get("mirna") or qs.get("gene") or qs.get("query_response")):
+        qs["query_response"] = (
+            "Which gene should I look up? Please provide its gene symbol."
+            if qs["mode"] == "gene_to_mirnas" else
+            "Which mature miRNA should I look up? Please provide its identifier and arm if known."
+        )
 
     return qs
 

@@ -203,6 +203,9 @@ def _fetch_pandas_candidate_pool(
     )
     limit = int(get_db_candidate_limit())
 
+    if cfg.pair_gene:
+        base_mask &= df_all[gene_norm_col or "gene_symbol"].astype(str).str.upper().eq(cfg.pair_gene)
+
     def _limit(df: pd.DataFrame) -> pd.DataFrame:
         ordered = df.copy()
         sort_columns: List[str] = []
@@ -367,6 +370,10 @@ def fetch_parquet_candidate_pool(query_token: str, cfg: "Any") -> Tuple[pd.DataF
         return df, diagnostics
 
     base = _base_filters(cfg, available)
+
+    if cfg.pair_gene:
+        pair_filter = _eq_upper(gene_norm_col or "gene_symbol", cfg.pair_gene)
+        base = pair_filter if base is None else base & pair_filter
 
     def _run(entity_expr: Any) -> pd.DataFrame:
         expr = entity_expr if base is None else (entity_expr & base)

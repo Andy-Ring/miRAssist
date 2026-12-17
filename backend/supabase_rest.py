@@ -135,6 +135,9 @@ def _build_query_params(
 
     params: List[Tuple[str, str]] = []
 
+    if cfg.pair_gene:
+        params.append((gene_norm_col or "gene_symbol", f"eq.{cfg.pair_gene}"))
+
     # entity / direction filter
     if direction == "mirna_to_targets":
         col = str(mirna_norm_col)

@@ -638,6 +638,16 @@ if result:
 
         st.markdown("## Answer")
 
+        if shortlist:
+            cohort = ((extract_queryspec(result) or {}).get("cancer") or {}).get("tcga")
+            if cohort:
+                column = f"{cohort}_spearman_rho"
+                if column in shortlist_df:
+                    shortlist_df.insert(3, f"{cohort} Spearman ρ", shortlist_df.pop(column))
+                st.caption(f"Showing {cohort} correlation evidence with the frozen RF ranking.")
+            else:
+                st.caption("General RF ranking. No tissue-specific filter was applied. "
+                           "Cohort measurements are available only for TCGA BRCA, COAD and PRAD.")
         summary_md = pick_summary_markdown(result)
         if summary_md:
             render_answer_markdown(summary_md, str(query_id or ""))
